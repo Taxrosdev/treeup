@@ -154,8 +154,11 @@ impl BlobRef {
         };
         let blob_path = blob.local_path_with_parent(blobs_path).await?;
 
-        match fs::hard_link(&path, blob_path).await {
+        match fs::hard_link(&path, &blob_path).await {
             Err(err) if err.kind() == io::ErrorKind::AlreadyExists => (),
+            Err(err) if err.kind() == io::ErrorKind::CrossesDevices => {
+                fs::copy(&path, blob_path).await?;
+            }
             e => e?,
         }
 
