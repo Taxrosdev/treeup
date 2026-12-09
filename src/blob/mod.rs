@@ -8,8 +8,13 @@ use snafu::ResultExt;
 use std::{
     io::{self, Write},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
 };
+
+static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 use tokio::{
     fs::{self, File},
     io::AsyncWriteExt,
@@ -67,16 +72,25 @@ impl BlobRef {
             .local_path_with_parent(blobs_path)
             .await
             .context(IoSnafu)?;
-        let tmp_path = path.with_extension("tmp");
-        let mut tmp_file = File::create(&tmp_path).await?;
         let hash_raw = hex::decode(&self.hash).context(HashDecodeSnafu {
             hash: self.hash.clone(),
         })?;
 
-        // if exists, don't redownload.
+        // If exists with the expected size, don't redownload.
         if fs::try_exists(&path).await? {
-            return Ok(());
+            let meta = fs::metadata(&path).await?;
+            if meta.len() == self.size {
+                return Ok(());
+            }
+            let _ = fs::remove_file(&path).await;
         }
+
+        let tmp_path = path.with_extension(format!(
+            "tmp.{}.{}",
+            std::process::id(),
+            TMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let mut tmp_file = File::create(&tmp_path).await?;
 
         let mut stream = Box::pin(
             downloader
@@ -126,10 +140,43 @@ impl BlobRef {
         let old_path = self.local_path(old_blobs_path);
         let new_path = self.local_path_with_parent(new_blobs_path).await?;
 
-        if fs::hard_link(&old_path, &new_path).await.is_err() {
-            // Fallback to copying. Installers are commonly on removable media, and not on the same
-            // partition.
-            fs::copy(old_path, new_path).await?;
+        match fs::hard_link(&old_path, &new_path).await {
+            Ok(()) => (),
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => (),
+            Err(_) => {
+                // Fallback to copying. Installers are commonly on removable media, and not on the same
+                // partition.
+                let tmp_path = new_path.with_extension(format!(
+                    "tmp.{}.{}",
+                    std::process::id(),
+                    TMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+                ));
+                if let Err(e) = fs::copy(&old_path, &tmp_path).await {
+                    let _ = fs::remove_file(&tmp_path).await;
+                    return Err(e);
+                }
+                if fs::try_exists(&new_path).await? {
+                    let meta = fs::metadata(&new_path).await?;
+                    if meta.len() == self.size {
+                        let _ = fs::remove_file(&tmp_path).await;
+                    } else {
+                        // Existing blob is corrupt
+                        let _ = fs::remove_file(&new_path).await;
+                        if let Err(e) = atomic_rename(tmp_path.clone(), new_path.clone()).await {
+                            let _ = fs::remove_file(&tmp_path).await;
+                            return Err(e);
+                        }
+                    }
+                } else {
+                    if let Err(e) = atomic_rename(tmp_path.clone(), new_path.clone()).await {
+                        let _ = fs::remove_file(&tmp_path).await;
+                        return Err(e);
+                    }
+                    if fs::try_exists(&tmp_path).await? {
+                        let _ = fs::remove_file(&tmp_path).await;
+                    }
+                }
+            }
         }
 
         Ok(true)
@@ -157,7 +204,36 @@ impl BlobRef {
         match fs::hard_link(&path, &blob_path).await {
             Err(err) if err.kind() == io::ErrorKind::AlreadyExists => (),
             Err(err) if err.kind() == io::ErrorKind::CrossesDevices => {
-                fs::copy(&path, blob_path).await?;
+                let tmp_path = blob_path.with_extension(format!(
+                    "tmp.{}.{}",
+                    std::process::id(),
+                    TMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+                ));
+                if let Err(e) = fs::copy(&path, &tmp_path).await {
+                    let _ = fs::remove_file(&tmp_path).await;
+                    return Err(e);
+                }
+                if fs::try_exists(&blob_path).await? {
+                    let meta = fs::metadata(&blob_path).await?;
+                    if meta.len() == blob.size {
+                        let _ = fs::remove_file(&tmp_path).await;
+                    } else {
+                        // Existing blob is corrupt
+                        let _ = fs::remove_file(&blob_path).await;
+                        if let Err(e) = atomic_rename(tmp_path.clone(), blob_path.clone()).await {
+                            let _ = fs::remove_file(&tmp_path).await;
+                            return Err(e);
+                        }
+                    }
+                } else {
+                    if let Err(e) = atomic_rename(tmp_path.clone(), blob_path.clone()).await {
+                        let _ = fs::remove_file(&tmp_path).await;
+                        return Err(e);
+                    }
+                    if fs::try_exists(&tmp_path).await? {
+                        let _ = fs::remove_file(&tmp_path).await;
+                    }
+                }
             }
             e => e?,
         }
